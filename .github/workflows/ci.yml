@@ -1,0 +1,95 @@
+name: Verify Algorithms Library
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify algorithms and properties
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21.0.13.1+2'
+      - name: Provision pinned Maven
+        shell: bash
+        run: |
+          bundle="$RUNNER_TEMP/apache-maven-3.9.16-bin.tar.gz"
+          curl --proto '=https' --fail --silent --show-error --location --retry 2 \
+            --output "$bundle" 'https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.9.16/apache-maven-3.9.16-bin.tar.gz'
+          printf '%s  %s\n' '831a8591fe20c8243b1dbe7d71e3244f31d1665b0804b2e825e38cbbe5ce0cafb8338851f90780735568773e0a6cd07bbec107cda0b896b008b861075358b6f6' "$bundle" | sha512sum --check
+          tar -xzf "$bundle" -C "$RUNNER_TEMP"
+          printf 'MAVEN_HOME=%s\n' "$RUNNER_TEMP/apache-maven-3.9.16" >> "$GITHUB_ENV"
+      - name: Verify JAR, property tests, example and benchmarks
+        shell: pwsh
+        run: ./scripts/verify.ps1
+      - name: Verify runtime dependency and documentation links
+        shell: bash
+        run: |
+          jdeps --print-module-deps target/algorithms-library-0.1.0.jar | tee target/runtime-modules.txt
+          test "$(cat target/runtime-modules.txt)" = java.base
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          import subprocess
+
+          root = Path.cwd()
+          tracked = subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0")
+          links = 0
+          for name in tracked:
+              path = Path(name)
+              if path.suffix != ".md":
+                  continue
+              for link in re.findall(r"\]\(([^)\s]+)\)", path.read_text(encoding="utf-8")):
+                  if "://" in link or link.startswith("#"):
+                      continue
+                  target = (path.parent / link.split("#", 1)[0]).resolve()
+                  if not target.is_relative_to(root) or not target.is_file():
+                      raise SystemExit(f"{name}: invalid local documentation link {link}")
+                  links += 1
+          print(f"Verified {links} local documentation links.")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: test-reports
+          path: |
+            target/surefire-reports/TEST-*.xml
+            target/example.txt
+            target/benchmark-smoke.txt
+            target/runtime-modules.txt
+          if-no-files-found: warn
+          retention-days: 7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Scan reachable Git history for secrets
+        env:
+          CGO_ENABLED: '0'
+          GOTOOLCHAIN: local
+        run: go run github.com/zricethezav/gitleaks/v8@v8.30.1 git --redact=100 --no-banner --log-opts='--all --full-history' .
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13.17'
+      - name: Build and verify source ZIP
+        shell: bash
+        run: |
+          python -X utf8 -B scripts/release_source.py build "$GITHUB_SHA"
+          python -X utf8 -B scripts/release_source.py verify "$GITHUB_SHA"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: source-candidate
+          path: |
+            bin/release/v0.1.0/${{ github.sha }}/algorithms-library-v0.1.0-source.zip
+            bin/release/v0.1.0/${{ github.sha }}/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
